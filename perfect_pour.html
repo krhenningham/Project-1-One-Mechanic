@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Perfect Pour</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0D1B2A;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 100vh;
+    font-family: 'Georgia', serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  canvas { display: block; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+const CFG = {
+  pourRate:    0.22,
+  zoneSize:    0.18,
+  zoneSizeMin: 0.08,
+  rateScale:   1.05,
+  zoneScale:   0.97,
+  hintDelay:   10000,  // ms of idle before hint appears
+};
+
+let fillLevel  = 0;
+let targetMin  = 0;
+let targetMax  = 0;
+let isPouring  = false;
+let gameState  = "IDLE";
+let pourRate   = CFG.pourRate;
+let zoneSize   = CFG.zoneSize;
+let roundCount = 0;
+let winStreak  = 0;
+let lastTime   = null;
+let animId     = null;
+
+// hint state
+let idleStart    = null;   // timestamp when IDLE began
+let hintAlpha    = 0;      // 0..1, fades in after hintDelay
+
+let overlayAlpha = 0;
+let shakeFrame   = 0;
+let splashParticles = [];
+let ripples = [];
+let bubbles = [];
+let droplets = [];
+let glassFlash = 0;
+let pourGlow   = 0;
+let idlePulse  = 0;
+
+const canvas = document.getElementById("c");
+const ctx    = canvas.getContext("2d");
+
+function resize() {
+  canvas.width  = Math.min(window.innerWidth,  500);
+  canvas.height = Math.min(window.innerHeight, 700);
+  if (!animId) draw(performance.now());
+}
+window.addEventListener("resize", resize);
+resize();
+
+function getGlass() {
+  const w = canvas.width, h = canvas.height;
+  return {
+    x: Math.round((w - Math.round(w * 0.32)) / 2),
+    y: Math.round(h * 0.18),
+    w: Math.round(w * 0.32),
+    h: Math.round(h * 0.52),
+  };
+}
+
+// ─── AUDIO ──────────────────────────────────────────────────────────────────
+let audioCtx, pourSource, pourGain, pourFilter;
+
+function ensureAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+function startPourSound() {
+  ensureAudio();
+  if (pourSource) return;
+  const buf = audioCtx.createBuffer(1, audioCtx.sampleRate * 2, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.6;
+  pourSource = audioCtx.createBufferSource();
+  pourSource.buffer = buf;
+  pourSource.loop = true;
+  pourFilter = audioCtx.createBiquadFilter();
+  pourFilter.type = "lowpass";
+  pourFilter.frequency.value = 900;
+  pourGain = audioCtx.createGain();
+  pourGain.gain.value = 0;
+  pourSource.connect(pourFilter).connect(pourGain).connect(audioCtx.destination);
+  pourSource.start();
+  pourGain.gain.linearRampToValueAtTime(0.18, audioCtx.currentTime + 0.08);
+}
+function stopPourSound() {
+  if (!pourSource) return;
+  pourGain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.12);
+  const s = pourSource; pourSource = null;
+  setTimeout(() => { try { s.stop(); } catch(e){} }, 200);
+}
+function playWin() {
+  ensureAudio();
+  [0, 80, 160].forEach((delay, i) => {
+    const freqs = [523.25, 659.25, 783.99];
+    setTimeout(() => {
+      const osc = audioCtx.createOscillator();
+      const g   = audioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freqs[i];
+      g.gain.setValueAtTime(0.22, audioCtx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.35);
+      osc.connect(g).connect(audioCtx.destination);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.35);
+    }, delay);
+  });
+}
+function playLose() {
+  ensureAudio();
+  const osc = audioCtx.createOscillator();
+  const g   = audioCtx.createGain();
+  osc.type = "sawtooth";
+  osc.frequency.value = 110;
+  g.gain.setValueAtTime(0.2, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.28);
+  osc.connect(g).connect(audioCtx.destination);
+  osc.start(); osc.stop(audioCtx.currentTime + 0.3);
+}
+
+// ─── PARTICLES ──────────────────────────────────────────────────────────────
+function spawnSplash(g) {
+  for (let i = 0; i < 22; i++) {
+    const angle = -Math.PI + Math.random() * Math.PI;
+    const speed = 60 + Math.random() * 160;
+    splashParticles.push({
+      x: g.x + Math.random() * g.w, y: g.y,
+      vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed - 80,
+      life: 1, decay: 0.025 + Math.random() * 0.02,
+      r: 3 + Math.random() * 5,
+      color: Math.random() > 0.5 ? "#1B9AAA" : "#06D6A0"
+    });
+  }
+}
+function spawnDroplets(g) {
+  for (let i = 0; i < 8; i++) {
+    droplets.push({
+      x: g.x - 4 + Math.random() * (g.w + 8), y: g.y - 10,
+      vy: 30 + Math.random() * 60,
+      life: 1, decay: 0.018, r: 2 + Math.random() * 3
+    });
+  }
+}
+function addBubble(g) {
+  if (Math.random() > 0.25) return;
+  bubbles.push({
+    x: g.x + 6 + Math.random() * (g.w - 12),
+    y: g.y + g.h - fillLevel * g.h,
+    vy: -(20 + Math.random() * 40),
+    life: 1, decay: 0.022, r: 1.5 + Math.random() * 2.5
+  });
+}
+function addRipple(g) {
+  if (Math.random() > 0.15) return;
+  ripples.push({
+    x: g.x + g.w * 0.5, y: g.y + g.h - fillLevel * g.h,
+    r: 2, maxR: g.w * 0.35, life: 1, decay: 0.028
+  });
+}
+
+// ─── INIT ROUND ─────────────────────────────────────────────────────────────
+function initRound() {
+  fillLevel  = 0;
+  isPouring  = false;
+  gameState  = "IDLE";
+  overlayAlpha = 0;
+  shakeFrame   = 0;
+  splashParticles = []; ripples = []; bubbles = []; droplets = [];
+  glassFlash = 0; idlePulse = 0;
+  hintAlpha  = 0;
+  idleStart  = performance.now();   // start the 10-second clock
+
+  const margin = 0.10;
+  const usable = 1 - margin * 2 - zoneSize;
+  targetMin = margin + Math.random() * usable;
+  targetMax = targetMin + zoneSize;
+  lastTime  = null;
+
+  if (!animId) animId = requestAnimationFrame(loop);
+}
+
+// ─── INPUT ──────────────────────────────────────────────────────────────────
+function startPour() {
+  if (gameState === "WIN" || gameState === "LOSE") return;
+  if (gameState === "IDLE" || gameState === "STOPPED") gameState = "POURING";
+  isPouring = true;
+  hintAlpha = 0;        // kill hint immediately on any interaction
+  idleStart = null;
+  startPourSound();
+}
+function stopPour() {
+  if (!isPouring) return;
+  isPouring = false;
+  stopPourSound();
+  if (gameState === "POURING") {
+    gameState = "STOPPED";
+    evaluate();
+  }
+}
+
+document.addEventListener("keydown", e => { if (e.code === "Space" && !e.repeat) { e.preventDefault(); startPour(); } });
+document.addEventListener("keyup",   e => { if (e.code === "Space") stopPour(); });
+canvas.addEventListener("mousedown",  e => { e.preventDefault(); startPour(); });
+canvas.addEventListener("mouseup",    () => stopPour());
+canvas.addEventListener("mouseleave", () => stopPour());
+canvas.addEventListener("touchstart", e => { e.preventDefault(); startPour(); }, { passive: false });
+canvas.addEventListener("touchend",   e => { e.preventDefault(); stopPour(); });
+
+// ─── EVALUATE ───────────────────────────────────────────────────────────────
+function evaluate() {
+  if (fillLevel >= targetMin && fillLevel <= targetMax) {
+    win();
+  } else {
+    lose();
+  }
+}
+function win() {
+  gameState = "WIN";
+  glassFlash = 1;
+  winStreak++;
+  roundCount++;
+  if (winStreak % 3 === 0) pourRate = Math.min(pourRate * CFG.rateScale, 0.65);
+  zoneSize = Math.max(zoneSize * CFG.zoneScale, CFG.zoneSizeMin);
+  playWin();
+  const g = getGlass();
+  for (let i = 0; i < 6; i++) addRipple(g);
+  setTimeout(initRound, 2000);
+}
+function lose() {
+  gameState  = "LOSE";
+  shakeFrame = 18;
+  playLose();
+  spawnSplash(getGlass());
+  setTimeout(initRound, 2000);
+}
+
+// ─── DRAW HELPERS ───────────────────────────────────────────────────────────
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ─── MAIN DRAW ──────────────────────────────────────────────────────────────
+function draw(ts) {
+  const g = getGlass();
+  const W = canvas.width, H = canvas.height;
+
+  let sx = 0, sy = 0;
+  if (shakeFrame > 0) {
+    sx = (Math.random() - 0.5) * 10 * (shakeFrame / 18);
+    sy = (Math.random() - 0.5) * 6  * (shakeFrame / 18);
+    shakeFrame--;
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // background vignette
+  const vg = ctx.createRadialGradient(W/2, H/2, H*0.1, W/2, H/2, H*0.75);
+  vg.addColorStop(0, "#132333"); vg.addColorStop(1, "#060E18");
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+
+  // round counter
+  if (roundCount > 0) {
+    ctx.fillStyle = "rgba(255,255,255,0.2)";
+    ctx.font = "bold 13px Georgia";
+    ctx.textAlign = "right";
+    ctx.fillText(`Round ${roundCount}`, W - 20, 30);
+  }
+
+  // faucet
+  const faucetX = g.x + g.w / 2;
+  const faucetY = g.y - 32;
+  ctx.save();
+  ctx.strokeStyle = "#3A5068"; ctx.lineWidth = 10; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(faucetX, g.y - 100); ctx.lineTo(faucetX, faucetY); ctx.stroke();
+  ctx.fillStyle = "#2A4058";
+  roundRect(ctx, faucetX - 16, faucetY - 8, 32, 28, 6); ctx.fill();
+  ctx.strokeStyle = "#4A7090"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = gameState === "POURING" ? "#06D6A0" : "#1B9AAA";
+  ctx.beginPath(); ctx.arc(faucetX, faucetY + 20, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  // pour stream
+  if (gameState === "POURING") {
+    pourGlow = Math.min(pourGlow + 0.1, 1);
+    const streamTop = faucetY + 25;
+    const fillY     = g.y + g.h - fillLevel * g.h;
+    const streamH   = fillY - streamTop;
+    if (streamH > 0) {
+      const waver = Math.sin(ts * 0.012) * 1.5;
+      const sg = ctx.createLinearGradient(0, streamTop, 0, streamTop + streamH);
+      sg.addColorStop(0, "rgba(6,214,160,0.9)"); sg.addColorStop(1, "rgba(27,154,170,0.7)");
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.moveTo(faucetX - 4 + waver, streamTop);
+      ctx.quadraticCurveTo(faucetX + waver, streamTop + streamH * 0.5, faucetX - 2, streamTop + streamH);
+      ctx.lineTo(faucetX + 2, streamTop + streamH);
+      ctx.quadraticCurveTo(faucetX + 4 + waver, streamTop + streamH * 0.5, faucetX + 4 + waver, streamTop);
+      ctx.closePath(); ctx.fill();
+      for (let i = 0; i < 2; i++) {
+        ctx.fillStyle = "rgba(255,255,255,0.5)";
+        ctx.beginPath();
+        ctx.arc(faucetX + (Math.random()-0.5)*4, streamTop + Math.random()*streamH, 1.2, 0, Math.PI*2);
+        ctx.fill();
+      }
+    }
+    addBubble(g); addRipple(g); spawnDroplets(g);
+  } else {
+    pourGlow = Math.max(pourGlow - 0.05, 0);
+  }
+
+  // glass shadow
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.5)"; ctx.shadowBlur = 30; ctx.shadowOffsetY = 12;
+  ctx.fillStyle = "rgba(0,0,0,0)";
+  roundRect(ctx, g.x, g.y, g.w, g.h, 10); ctx.fill();
+  ctx.restore();
+
+  // clip to glass interior
+  ctx.save();
+  roundRect(ctx, g.x + 2, g.y + 2, g.w - 4, g.h - 4, 8);
+  ctx.clip();
+
+  // liquid fill
+  const fillH = fillLevel * g.h;
+  const fillY = g.y + g.h - fillH;
+  if (fillH > 0) {
+    const liquidColor = gameState === "WIN" ? "#FFD166" : gameState === "LOSE" ? "#E63946" : null;
+    const lg = ctx.createLinearGradient(g.x, fillY, g.x + g.w, fillY + fillH);
+    if (liquidColor) { lg.addColorStop(0, liquidColor); lg.addColorStop(1, liquidColor); }
+    else { lg.addColorStop(0, "#06D6A0"); lg.addColorStop(0.5,"#1B9AAA"); lg.addColorStop(1, "#0A7A8E"); }
+    ctx.fillStyle = lg;
+    ctx.fillRect(g.x, fillY, g.w, fillH);
+    if (gameState !== "WIN" && gameState !== "LOSE") {
+      ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fillRect(g.x, fillY, g.w, 4);
+      ctx.fillStyle = "rgba(255,255,255,0.04)"; ctx.fillRect(g.x, fillY + 5, g.w, 2);
+    }
+  }
+
+  // target zone
+  const zoneTop = g.y + g.h - targetMax * g.h;
+  const zoneBot = g.y + g.h - targetMin * g.h;
+  const zoneH   = zoneBot - zoneTop;
+  idlePulse = (ts * 0.002) % (Math.PI * 2);
+  ctx.fillStyle = `rgba(244,162,97,${0.28 + Math.sin(idlePulse) * 0.06})`;
+  ctx.fillRect(g.x, zoneTop, g.w, zoneH);
+  const centerY = (zoneTop + zoneBot) / 2;
+  ctx.strokeStyle = "#F4A261"; ctx.lineWidth = 2.5; ctx.setLineDash([6, 4]);
+  ctx.beginPath(); ctx.moveTo(g.x, centerY); ctx.lineTo(g.x + g.w, centerY); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = "rgba(244,162,97,0.8)"; ctx.lineWidth = 2;
+  [[g.x, g.x + 10], [g.x + g.w - 10, g.x + g.w]].forEach(([x1, x2]) => {
+    [zoneTop, centerY, zoneBot].forEach(ty => {
+      ctx.beginPath(); ctx.moveTo(x1, ty); ctx.lineTo(x2, ty); ctx.stroke();
+    });
+  });
+
+  // ripples + bubbles
+  ripples.forEach(r => {
+    ctx.strokeStyle = `rgba(255,255,255,${r.life * 0.35})`; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.ellipse(r.x, r.y, r.r, r.r * 0.3, 0, 0, Math.PI * 2); ctx.stroke();
+  });
+  bubbles.forEach(b => {
+    ctx.fillStyle = `rgba(255,255,255,${b.life * 0.5})`;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.restore(); // end glass clip
+
+  // glass outline
+  ctx.save();
+  if (pourGlow > 0) { ctx.shadowColor = "rgba(6,214,160,0.4)"; ctx.shadowBlur = 20 * pourGlow; }
+  if (gameState === "WIN") { ctx.shadowColor = `rgba(255,209,102,${glassFlash})`; ctx.shadowBlur = 30; }
+  if (gameState === "LOSE") { ctx.shadowColor = "rgba(230,57,70,0.6)"; ctx.shadowBlur = 24; }
+  const glassGrad = ctx.createLinearGradient(g.x, 0, g.x + g.w, 0);
+  glassGrad.addColorStop(0,   "rgba(200,220,240,0.55)");
+  glassGrad.addColorStop(0.3, "rgba(200,220,240,0.25)");
+  glassGrad.addColorStop(0.7, "rgba(200,220,240,0.15)");
+  glassGrad.addColorStop(1,   "rgba(200,220,240,0.5)");
+  ctx.strokeStyle = glassGrad; ctx.lineWidth = 2.5;
+  roundRect(ctx, g.x, g.y, g.w, g.h, 10); ctx.stroke();
+  ctx.strokeStyle = "rgba(255,255,255,0.07)"; ctx.lineWidth = 1;
+  roundRect(ctx, g.x + 4, g.y + 4, g.w - 8, g.h - 8, 7); ctx.stroke();
+  ctx.restore();
+
+  // fill-level line
+  if (fillLevel > 0 && gameState !== "WIN" && gameState !== "LOSE") {
+    const fl = g.y + g.h - fillLevel * g.h;
+    ctx.strokeStyle = "rgba(255,255,255,0.4)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(g.x + 3, fl); ctx.lineTo(g.x + g.w - 3, fl); ctx.stroke();
+  }
+
+  // droplets + splash
+  droplets.forEach(d => {
+    ctx.fillStyle = `rgba(6,214,160,${d.life * 0.7})`;
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+  });
+  splashParticles.forEach(p => {
+    ctx.fillStyle = p.color + Math.floor(p.life * 255).toString(16).padStart(2,"0");
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2); ctx.fill();
+  });
+
+  // HUD text
+  ctx.textAlign = "center";
+  if (gameState === "WIN") {
+    overlayAlpha = Math.min(overlayAlpha + 0.06, 1);
+    ctx.fillStyle = `rgba(255,209,102,${overlayAlpha})`;
+    ctx.font = `bold ${Math.round(W * 0.11)}px Georgia`;
+    ctx.fillText("Perfect!", W/2, g.y - 48);
+    ctx.font = `${Math.round(W * 0.048)}px Georgia`;
+    ctx.fillStyle = `rgba(255,255,255,${overlayAlpha * 0.7})`;
+    ctx.fillText("releasing next round…", W/2, g.y + g.h + 50);
+  } else if (gameState === "LOSE") {
+    overlayAlpha = Math.min(overlayAlpha + 0.06, 1);
+    ctx.fillStyle = `rgba(230,57,70,${overlayAlpha})`;
+    ctx.font = `bold ${Math.round(W * 0.09)}px Georgia`;
+    ctx.fillText(fillLevel >= 1.0 ? "Overflowed!" : fillLevel > targetMax ? "Overfilled!" : "Underfilled!", W/2, g.y - 48);
+    ctx.font = `${Math.round(W * 0.045)}px Georgia`;
+    ctx.fillStyle = `rgba(255,255,255,${overlayAlpha * 0.6})`;
+    ctx.fillText("try again…", W/2, g.y + g.h + 50);
+  } else if (gameState === "IDLE" && hintAlpha > 0) {
+    // hint only appears after CFG.hintDelay ms of idle, then fades in
+    ctx.fillStyle = `rgba(255,255,255,${hintAlpha * 0.55})`;
+    ctx.font = `${Math.round(W * 0.052)}px Georgia`;
+    ctx.fillText("Hold to pour", W/2, g.y + g.h + 52);
+  }
+
+  // fill % readout
+  if (gameState === "POURING" || gameState === "STOPPED") {
+    const pct = Math.round(fillLevel * 100);
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = `${Math.round(W * 0.038)}px Georgia`;
+    ctx.fillText(`${pct}%`, W/2, g.y + g.h + 52);
+  }
+
+  // glass flash
+  if (glassFlash > 0) {
+    ctx.save();
+    roundRect(ctx, g.x, g.y, g.w, g.h, 10);
+    ctx.fillStyle = `rgba(255,255,255,${glassFlash * 0.35})`; ctx.fill();
+    ctx.restore();
+    glassFlash -= 0.04;
+  }
+
+  ctx.restore(); // end shake translate
+}
+
+// ─── GAME LOOP ───────────────────────────────────────────────────────────────
+function loop(ts) {
+  const dt = lastTime === null ? 0 : (ts - lastTime) / 1000;
+  lastTime = ts;
+
+  // update fill
+  if (isPouring && gameState === "POURING") {
+    fillLevel = Math.min(fillLevel + pourRate * dt, 1.0);
+    // overflow check — fixed: was a tautology in the original
+    if (fillLevel >= 1.0) {
+      isPouring = false;
+      stopPourSound();
+      gameState  = "LOSE";
+      shakeFrame = 18;
+      playLose();
+      spawnSplash(getGlass());
+      setTimeout(initRound, 2200);
+    }
+  }
+
+  // update hint alpha — fade in after hintDelay ms of uninterrupted IDLE
+  if (gameState === "IDLE" && idleStart !== null) {
+    const elapsed = ts - idleStart;
+    if (elapsed >= CFG.hintDelay) {
+      // fade in over 1.5 s after the delay expires
+      hintAlpha = Math.min((elapsed - CFG.hintDelay) / 1500, 1);
+    }
+  }
+
+  // update particles
+  splashParticles.forEach(p => {
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 340 * dt; p.life -= p.decay;
+  });
+  splashParticles = splashParticles.filter(p => p.life > 0);
+  ripples.forEach(r => { r.r = Math.min(r.r + 60 * dt, r.maxR); r.life -= r.decay; });
+  ripples = ripples.filter(r => r.life > 0 && r.r < r.maxR);
+  bubbles.forEach(b => { b.y += b.vy * dt; b.x += Math.sin(b.y * 0.1) * 0.5; b.life -= b.decay; });
+  bubbles = bubbles.filter(b => b.life > 0);
+  droplets.forEach(d => { d.y += d.vy * dt; d.vy += 200 * dt; d.life -= d.decay; });
+  droplets = droplets.filter(d => d.life > 0);
+
+  draw(ts);
+  animId = requestAnimationFrame(loop);
+}
+
+initRound();
+</script>
+</body>
+</html>
